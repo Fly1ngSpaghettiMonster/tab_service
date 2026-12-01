@@ -29,7 +29,7 @@ docker compose exec db psql -U tab -d tab
 | `TAB_ADMIN_KEY` | empty (admin off) | Unlocks the admin dashboard and `GET /api/admin/sessions`. At least 32 characters. Must differ from `TAB_API_KEY`. |
 | `TAB_PUBLIC_VIEWER_URL` | `https://tab.aabder.xyz/view` | Base of the share link. The viewer token is appended as `#fragment`. |
 | `TAB_ALLOWED_ORIGINS` | empty | Comma-separated CORS origins, only needed if the viewer is served from another origin. |
-| `TAB_RETENTION_DAYS` | `60` | Sessions and samples older than this are deleted. |
+| `TAB_RETENTION_DAYS` | `60` | Samples older than this are deleted, and sessions without activity for this long. |
 | `TAB_HTTP_PORT` | `8080` | Host port of the API. |
 
 ### Version
@@ -70,15 +70,44 @@ Only NPM should be able to reach port 8080. The service trusts the `X-Forwarded-
 ## Data flow
 
 ```
-phone ── POST /api/sessions (X-Api-Key) ──────────────► session + owner token + share link
+phone ── PUT /api/sessions/{id} (X-Api-Key) ──────────► session created or opened again
 phone ── SignalR /hubs/trip: Resume, PublishSamples ──► TimescaleDB ──► Samples event ──► viewers
 viewer ─ SignalR /hubs/trip: Join(viewerToken) ───────► snapshot, then live Samples events
+phone ── POST /api/sessions/{id}/pause (Bearer owner) ► link kept, viewers told
 phone ── POST /api/sessions/{id}/close (Bearer owner) ► link dead, viewers disconnected
+phone ── POST /api/sessions/{id}/samples (Bearer ...) ► late upload, also after closing
 ```
 
 ## API
 
+### `PUT /api/sessions/{id}`
+
+Header: `X-Api-Key: <TAB_API_KEY>`. The phone makes the id and both tokens itself (base64url, at least 43 characters) and keeps them with the trip, so a trip always has one session and one link. Calling it again is harmless.
+
+```json
+{ "ownerToken": "…", "viewerToken": "…", "clientTripId": "42", "startedAtUtc": "2026-12-01T10:00:00Z",
+  "locationSource": "fused high-accuracy 1000ms", "open": true }
+```
+
+- Unknown id (also after retention deleted it): the session is created, open or, with `open: false`, closed with reason `uploaded`.
+- Known id with the right owner token: with `open: true` a closed, expired or paused session is opened again and **its link works again**. With `open: false` nothing changes.
+- Returns `{ "sessionId", "viewerUrl", "lastSequence" }`.
+
+Errors: `400` malformed token, `401` wrong key, `409` wrong owner token or link of another session.
+
+### `POST /api/sessions/{id}/samples`
+
+Header: `Authorization: Bearer <ownerToken>`. Body: 1 to 500 `SampleDto`. Also accepts **closed** sessions and never opens one, so a trip can be completed after it ended.
+
+Returns `{ "received", "inserted", "rejected", "lastSequence" }`. `rejected` samples are invalid or older than the retention period. Limit: 240/min per IP.
+
+### `POST /api/sessions/{id}/pause`
+
+Header: `Authorization: Bearer <ownerToken>`. Returns `204`. The link keeps working and viewers receive `SessionPaused`. The pause ends with `PUT` (`open: true`) or the next `PublishSamples`.
+
 ### `POST /api/sessions`
+
+Used by app versions before 2026.12.02; the server makes the id and tokens.
 
 Header: `X-Api-Key: <TAB_API_KEY>`.
 
@@ -116,7 +145,7 @@ Header: `X-Viewer-Token: <token from the link fragment>`.
 
 Header: `X-Admin-Key: <TAB_ADMIN_KEY>`.
 
-- Returns every stored session, open or closed, newest first. Each entry has `sessionId`, `clientTripId`, `startedAtUtc`, `closedAt`, `closeReason`, `sampleCount`, `firstSampleUtc` and `lastSampleUtc`.
+- Returns every stored session, open or closed, latest trip first. Each entry has `sessionId`, `clientTripId`, `startedAtUtc`, `closedAt`, `closeReason`, `pausedAt`, `sampleCount`, `firstSampleUtc` and `lastSampleUtc`.
 - Returns `401` for a wrong key, or when the admin key is not configured.
 
 The web dashboard opens at `https://tab.aabder.xyz/view#<TAB_ADMIN_KEY>`. The domain root (`/`) redirects to `/view/`.
@@ -146,6 +175,7 @@ Events from server to viewer:
 
 - `Samples(SampleDto[])`: newly stored samples only.
 - `SessionClosed(reason)`: `ended`, `revoked` or `expired`.
+- `SessionPaused()` and `SessionResumed()`: the phone paused the trip or goes on.
 
 A sample can show up both in the snapshot and in a `Samples` event, so viewers should de-duplicate by `sequence`.
 
@@ -154,22 +184,22 @@ Hub errors are `HubException` messages: `unauthorized`, `session-closed`, `not-f
 `SampleDto` is the phone's raw fix (camelCase JSON):
 
 ```json
-{ "sequence": 0, "timestampUtc": "2026-11-06T10:00:01Z", "latitude": 47.47, "longitude": 19.05,
+{ "sequence": 0, "segment": 0, "timestampUtc": "2026-11-06T10:00:01Z", "latitude": 47.47, "longitude": 19.05,
   "speedMps": 12.3, "accuracyMeters": 4.2, "altitudeMeters": 110.0, "heading": 87.0, "provider": "fused",
   "satellitesUsed": 14, "satellitesInView": 27, "speedAccuracyMps": 0.4, "bearingAccuracyDeg": 3.1 }
 ```
 
-The phone sends only valid coordinates and timestamps. Samples with out-of-range coordinates or implausible timestamps are dropped, but they are still acknowledged.
+`segment` is the part of the trip, one more after each pause; 0 if missing. The phone sends only valid coordinates and timestamps. Samples with out-of-range coordinates or implausible timestamps are dropped, but they are still acknowledged.
 
 ## Database
 
-- **`share_sessions`:** one row per share. It holds token hashes (never the tokens), `closed_at` / `close_reason`, `last_seen_at` and `last_sequence`.
+- **`share_sessions`:** one row per share. It holds token hashes (never the tokens), `closed_at` / `close_reason`, `paused_at`, `last_seen_at` and `last_sequence`.
 - **`gps_samples`:** a Timescale hypertable on `time`, one row per raw fix, keyed by `(session_id, sequence)`.
 
 Retention works in two ways:
 
 - A Timescale policy drops sample chunks older than `TAB_RETENTION_DAYS`.
-- An hourly job deletes old sessions together with their samples. The same job closes sessions that have had no uploads for 12 h (`expired`), for example when the phone died mid-trip.
+- An hourly job deletes sessions without activity for that long, together with their samples. The same job closes sessions that have had no uploads for 12 h (`expired`), for example when the phone died mid-trip.
 
 ## Security notes
 
@@ -177,7 +207,7 @@ Retention works in two ways:
 - **The viewer token is in the URL fragment** (`#…`). Browsers never send the fragment in requests, so it never appears in NPM or server logs. Clients pass it in a header or a hub argument. The phone's owner token travels in hub arguments for the same reason.
 - **API key:** `TAB_API_KEY` protects session creation. It is built into the app, so anyone with the APK can extract it. That is acceptable for a single owner. If it leaks, rotate it in `.env` and in the app's `.env.local`.
 - **Admin key:** `TAB_ADMIN_KEY` reveals every stored trip, so keep it out of the app and long (e.g. `openssl rand -hex 32`). The dashboard reads it from the link fragment, moves it into the tab's session storage and removes it from the address bar. Admin requests are limited to 120/min per IP; the key length is what makes guessing hopeless.
-- **Revocation:** closing a share stops serving both new and old data and disconnects viewers. A viewer can still keep whatever they already saw.
+- **Revocation:** closing a share stops serving both new and old data and disconnects viewers. Sharing the same trip again makes the same link work again, for everyone who has it. A viewer can still keep whatever they already saw.
 - **Location privacy:** a shared trip reveals where it starts and ends, which may be your home. Consider starting to share after leaving, or a future privacy-zone trim.
-- **Rate limits:** per IP, 10/min for creating sessions, 60/min for snapshots and 120/min for hub connections.
+- **Rate limits:** per IP, 10/min for creating sessions, 30/min for opening, pausing and closing, 240/min for uploads, 60/min for snapshots and 120/min for hub connections.
 - **Network:** the database is only reachable inside the Compose network.

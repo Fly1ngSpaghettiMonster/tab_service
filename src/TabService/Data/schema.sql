@@ -37,6 +37,11 @@ CREATE TABLE IF NOT EXISTS gps_samples (
     bearing_accuracy_deg double precision
 );
 
+-- Added later. Constant defaults, so existing rows need no rewrite.
+-- segment: part of the trip, 0 for the first and one more after each pause.
+ALTER TABLE gps_samples ADD COLUMN IF NOT EXISTS segment integer NOT NULL DEFAULT 0;
+ALTER TABLE share_sessions ADD COLUMN IF NOT EXISTS paused_at timestamptz;
+
 SELECT create_hypertable('gps_samples', by_range('time', INTERVAL '1 day'), if_not_exists => TRUE);
 
 -- Unique per (session, sequence); must contain the partitioning column. Makes uploads idempotent.

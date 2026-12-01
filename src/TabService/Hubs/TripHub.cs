@@ -14,6 +14,12 @@ public static class HubEvents
 
     /// <summary>Payload: close reason ("ended", "revoked", "expired"). The server disconnects right after.</summary>
     public const string SessionClosed = "SessionClosed";
+
+    /// <summary>No payload. The phone paused the trip; the session stays open.</summary>
+    public const string SessionPaused = "SessionPaused";
+
+    /// <summary>No payload. The paused trip goes on.</summary>
+    public const string SessionResumed = "SessionResumed";
 }
 
 /// <summary>
@@ -27,8 +33,9 @@ public sealed class TripHub(
     SessionStore sessions,
     SampleStore samples,
     ConnectionTracker tracker,
-    IOptions<TabOptions> options,
-    ILogger<TripHub> log) : Hub
+    SampleIngest ingest,
+    SessionService service,
+    IOptions<TabOptions> options) : Hub
 {
     // Error messages the phone reacts to. HubException messages are the only ones sent to clients.
     public const string ErrorUnauthorized = "unauthorized";
@@ -53,27 +60,10 @@ public sealed class TripHub(
         var session = await AuthorizeOwnerAsync(sessionId, ownerToken);
         if (batch.Length == 0) return session.LastSequence;
 
-        var now = DateTimeOffset.UtcNow;
-        var oldest = now.AddDays(-opts.RetentionDays);
-        var newest = now.AddHours(1);
-        var valid = batch
-            .Where(s => s.Sequence >= 0
-                && s.Latitude is >= -90 and <= 90 && s.Longitude is >= -180 and <= 180
-                && s.TimestampUtc >= oldest && s.TimestampUtc <= newest)
-            .DistinctBy(s => s.Sequence)
-            .OrderBy(s => s.Sequence)
-            .ToList();
-        if (valid.Count < batch.Length)
-            log.LogWarning("Session {Session}: dropped {Count} invalid samples", sessionId, batch.Length - valid.Count);
-
         var ct = Context.ConnectionAborted;
-        var inserted = await samples.InsertAsync(sessionId, valid, ct);
-        // Acknowledge the whole batch, invalid samples included, so the phone never retries them forever.
-        var last = await sessions.TouchAsync(sessionId, batch.Max(s => s.Sequence), ct);
-
-        if (inserted.Count > 0)
-            await Clients.Group(Group(sessionId)).SendAsync(HubEvents.Samples, valid.Where(s => inserted.Contains(s.Sequence)).ToList(), ct);
-        return last;
+        // Normally the phone resumes over HTTP first; this covers a resume that never got through.
+        if (session.PausedAt is not null) await service.SetPausedAsync(sessionId, false, ct);
+        return (await ingest.IngestAsync(sessionId, batch, ct)).LastSequence;
     }
 
     /// <summary>

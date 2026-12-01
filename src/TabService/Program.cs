@@ -24,6 +24,7 @@ builder.Services.AddSingleton<SessionStore>();
 builder.Services.AddSingleton<SampleStore>();
 builder.Services.AddSingleton<ConnectionTracker>();
 builder.Services.AddSingleton<SessionService>();
+builder.Services.AddSingleton<SampleIngest>();
 builder.Services.AddHostedService<RetentionService>();
 
 builder.Services.AddSignalR(o =>
@@ -47,6 +48,7 @@ builder.Services.AddRateLimiter(o =>
     o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     o.AddPolicy("create", ctx => PerIp(ctx, 10));
     o.AddPolicy("owner", ctx => PerIp(ctx, 30));
+    o.AddPolicy("upload", ctx => PerIp(ctx, 240)); // a whole trip in batches of MaxBatchSize
     o.AddPolicy("view", ctx => PerIp(ctx, 60));
     o.AddPolicy("hub", ctx => PerIp(ctx, 120));
     o.AddPolicy("admin", ctx => PerIp(ctx, 120)); // the key itself (>= 32 random chars) is what stops guessing
@@ -82,6 +84,45 @@ api.MapPost("/sessions", async (HttpRequest http, CreateSessionRequest? body, Se
         return Results.Unauthorized();
     return Results.Ok(await service.CreateAsync(body ?? new CreateSessionRequest(null, null, null), ct));
 }).RequireRateLimiting("create");
+
+// Phone: make sure a session with this id exists, and with "open" that it is open. The phone chooses
+// the id and tokens, so calling this again resumes the same journey under the same link.
+api.MapPut("/sessions/{id:guid}", async (Guid id, HttpRequest http, PutSessionRequest body, SessionService service, IOptions<TabOptions> options, CancellationToken ct) =>
+{
+    if (!Tokens.EqualsConstantTime(http.Headers["X-Api-Key"].ToString(), options.Value.ApiKey))
+        return Results.Unauthorized();
+    if (id == Guid.Empty || !Tokens.IsWellFormed(body.OwnerToken) || !Tokens.IsWellFormed(body.ViewerToken))
+        return Results.BadRequest();
+    try
+    {
+        return await service.PutAsync(id, body, ct) is { } session ? Results.Ok(session) : Results.Conflict();
+    }
+    catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.UniqueViolation)
+    {
+        return Results.Conflict(); // the viewer token belongs to another session
+    }
+}).RequireRateLimiting("owner");
+
+// Phone: samples outside the live connection, e.g. a whole trip uploaded later. Unlike the hub, this
+// also accepts closed sessions; it never opens one, so a dead link stays dead.
+api.MapPost("/sessions/{id:guid}/samples", async (Guid id, HttpRequest http, SampleDto[] batch, SessionStore sessions, SampleIngest ingest, IOptions<TabOptions> options, CancellationToken ct) =>
+{
+    var session = await sessions.GetAsync(id, ct);
+    if (session is null || !Tokens.Matches(BearerToken(http), session.OwnerTokenHash))
+        return Results.Unauthorized();
+    if (batch.Length == 0 || batch.Length > options.Value.MaxBatchSize) return Results.BadRequest();
+    return Results.Ok(await ingest.IngestAsync(id, batch, ct));
+}).RequireRateLimiting("upload");
+
+// Phone: the trip is paused. The link keeps working; PUT with "open" ends the pause.
+api.MapPost("/sessions/{id:guid}/pause", async (Guid id, HttpRequest http, SessionStore sessions, SessionService service, CancellationToken ct) =>
+{
+    var session = await sessions.GetAsync(id, ct);
+    if (session is null || !Tokens.Matches(BearerToken(http), session.OwnerTokenHash))
+        return Results.Unauthorized();
+    await service.SetPausedAsync(id, true, ct);
+    return Results.NoContent();
+}).RequireRateLimiting("owner");
 
 // Phone: stop sharing ("revoked") or trip finished ("ended"). The link stops working immediately.
 api.MapPost("/sessions/{id:guid}/close", async (Guid id, HttpRequest http, CloseSessionRequest? body, SessionStore sessions, SessionService service, CancellationToken ct) =>

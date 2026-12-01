@@ -11,17 +11,18 @@ public sealed record SessionRow(
     DateTimeOffset LastSeenAt,
     DateTimeOffset? ClosedAt,
     string? CloseReason,
-    int LastSequence)
+    int LastSequence,
+    DateTimeOffset? PausedAt)
 {
     public bool IsOpen => ClosedAt is null;
 
-    public SessionInfo ToInfo() => new(Id, StartedAtUtc, LocationSource, CreatedAt, LastSeenAt, LastSequence, ClosedAt, CloseReason);
+    public SessionInfo ToInfo() => new(Id, StartedAtUtc, LocationSource, CreatedAt, LastSeenAt, LastSequence, ClosedAt, CloseReason, PausedAt);
 }
 
 public sealed class SessionStore(NpgsqlDataSource db)
 {
     private const string Columns =
-        "id, started_at_utc, location_source, owner_token_hash, created_at, last_seen_at, closed_at, close_reason, last_sequence";
+        "id, started_at_utc, location_source, owner_token_hash, created_at, last_seen_at, closed_at, close_reason, last_sequence, paused_at";
 
     public async Task<Guid> CreateAsync(
         string? clientTripId, DateTimeOffset startedAtUtc, string? locationSource,
@@ -41,6 +42,51 @@ public sealed class SessionStore(NpgsqlDataSource db)
         cmd.Parameters.AddWithValue("viewer", viewerTokenHash);
         await cmd.ExecuteNonQueryAsync(ct);
         return id;
+    }
+
+    /// <summary>Creates a session with the given id, open or already closed. False if the id exists.</summary>
+    public async Task<bool> TryCreateAsync(
+        Guid id, string? clientTripId, DateTimeOffset startedAtUtc, string? locationSource,
+        byte[] ownerTokenHash, byte[] viewerTokenHash, string? closeReason, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            INSERT INTO share_sessions (id, client_trip_id, started_at_utc, location_source, owner_token_hash,
+                                        viewer_token_hash, closed_at, close_reason)
+            VALUES (@id, @trip, @started, @source, @owner, @viewer,
+                    CASE WHEN @reason IS NULL THEN NULL ELSE now() END, @reason)
+            ON CONFLICT (id) DO NOTHING
+            """);
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("trip", (object?)clientTripId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("started", startedAtUtc.ToUniversalTime());
+        cmd.Parameters.AddWithValue("source", (object?)locationSource ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("owner", ownerTokenHash);
+        cmd.Parameters.AddWithValue("viewer", viewerTokenHash);
+        cmd.Parameters.Add(new NpgsqlParameter("reason", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)closeReason ?? DBNull.Value });
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
+    }
+
+    /// <summary>Opens a session again, whether it was closed, paused or expired.</summary>
+    public async Task ReopenAsync(Guid id, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            "UPDATE share_sessions SET closed_at = NULL, close_reason = NULL, paused_at = NULL, last_seen_at = now() WHERE id = @id");
+        cmd.Parameters.AddWithValue("id", id);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>Sets or clears the pause of an open session. Returns false if nothing changed.</summary>
+    public async Task<bool> SetPausedAsync(Guid id, bool paused, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            UPDATE share_sessions SET paused_at = CASE WHEN @paused THEN now() END, last_seen_at = now()
+            WHERE id = @id AND closed_at IS NULL AND (paused_at IS NULL) = @paused
+            """);
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("paused", paused);
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
     }
 
     public Task<SessionRow?> GetAsync(Guid id, CancellationToken ct) =>
@@ -87,12 +133,12 @@ public sealed class SessionStore(NpgsqlDataSource db)
         return ids;
     }
 
-    /// <summary>Deletes sessions (and their samples) created longer ago than the retention period.</summary>
+    /// <summary>Deletes sessions (and their samples) with no activity for the retention period.</summary>
     public async Task<int> DeleteOlderThanAsync(TimeSpan age, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
             """
-            WITH old AS (DELETE FROM share_sessions WHERE created_at < now() - @age RETURNING id),
+            WITH old AS (DELETE FROM share_sessions WHERE GREATEST(created_at, last_seen_at) < now() - @age RETURNING id),
                  gone AS (DELETE FROM gps_samples WHERE session_id IN (SELECT id FROM old))
             SELECT count(*) FROM old
             """);
@@ -100,19 +146,19 @@ public sealed class SessionStore(NpgsqlDataSource db)
         return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct));
     }
 
-    /// <summary>Every stored session with its sample count and time span, newest first (admin dashboard).</summary>
+    /// <summary>Every stored session with its sample count and time span, latest trip first (admin dashboard).</summary>
     public async Task<List<AdminSessionSummary>> ListAllAsync(CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
             """
             SELECT s.id, s.client_trip_id, s.started_at_utc, s.location_source, s.created_at, s.last_seen_at,
-                   s.closed_at, s.close_reason, st.n, st.first_time, st.last_time
+                   s.closed_at, s.close_reason, st.n, st.first_time, st.last_time, s.paused_at
             FROM share_sessions s
             LEFT JOIN LATERAL (
                 SELECT count(*) AS n, min(g.time) AS first_time, max(g.time) AS last_time
                 FROM gps_samples g WHERE g.session_id = s.id
             ) st ON true
-            ORDER BY s.created_at DESC
+            ORDER BY s.started_at_utc DESC
             """);
         var list = new List<AdminSessionSummary>();
         await using var r = await cmd.ExecuteReaderAsync(ct);
@@ -129,7 +175,8 @@ public sealed class SessionStore(NpgsqlDataSource db)
                 r.IsDBNull(7) ? null : r.GetString(7),
                 r.GetInt64(8),
                 r.IsDBNull(9) ? null : r.GetFieldValue<DateTimeOffset>(9),
-                r.IsDBNull(10) ? null : r.GetFieldValue<DateTimeOffset>(10)));
+                r.IsDBNull(10) ? null : r.GetFieldValue<DateTimeOffset>(10),
+                r.IsDBNull(11) ? null : r.GetFieldValue<DateTimeOffset>(11)));
         }
         return list;
     }
@@ -149,6 +196,7 @@ public sealed class SessionStore(NpgsqlDataSource db)
             r.GetFieldValue<DateTimeOffset>(5),
             r.IsDBNull(6) ? null : r.GetFieldValue<DateTimeOffset>(6),
             r.IsDBNull(7) ? null : r.GetString(7),
-            r.GetInt32(8));
+            r.GetInt32(8),
+            r.IsDBNull(9) ? null : r.GetFieldValue<DateTimeOffset>(9));
     }
 }

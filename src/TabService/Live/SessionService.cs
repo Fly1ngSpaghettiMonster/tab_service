@@ -22,9 +22,43 @@ public sealed class SessionService(
             Tokens.Hash(ownerToken), Tokens.Hash(viewerToken), ct);
         log.LogInformation("Session {Session} created", id);
 
-        // The viewer token goes in the fragment: browsers never send it to any server, so it stays out of logs.
-        var viewerUrl = $"{options.Value.PublicViewerUrl.TrimEnd('/')}#{viewerToken}";
-        return new CreateSessionResponse(id, ownerToken, viewerUrl);
+        return new CreateSessionResponse(id, ownerToken, ViewerUrl(viewerToken));
+    }
+
+    /// <summary>
+    /// Creates the session if it is unknown (never seen, or deleted after retention); with Open, opens
+    /// it again if it was closed or paused. Null if the id or the link belongs to someone else.
+    /// </summary>
+    public async Task<PutSessionResponse?> PutAsync(Guid id, PutSessionRequest req, CancellationToken ct)
+    {
+        var viewerHash = Tokens.Hash(req.ViewerToken!);
+        var created = await sessions.TryCreateAsync(
+            id, Trim(req.ClientTripId, 64), req.StartedAtUtc ?? DateTimeOffset.UtcNow, Trim(req.LocationSource, 128),
+            Tokens.Hash(req.OwnerToken!), viewerHash, req.Open ? null : CloseReasons.Uploaded, ct);
+        var session = await sessions.GetAsync(id, ct);
+        if (session is null || !Tokens.Matches(req.OwnerToken, session.OwnerTokenHash)) return null;
+        // The link must be the one this session was created with.
+        if ((await sessions.GetByViewerTokenHashAsync(viewerHash, ct))?.Id != id) return null;
+
+        if (created)
+        {
+            log.LogInformation("Session {Session} created by the phone ({State})", id, req.Open ? "open" : "upload only");
+        }
+        else if (req.Open && (!session.IsOpen || session.PausedAt is not null))
+        {
+            await sessions.ReopenAsync(id, ct);
+            log.LogInformation("Session {Session} opened again", id);
+            await hub.Clients.Group(TripHub.Group(id)).SendAsync(HubEvents.SessionResumed, ct);
+        }
+        return new PutSessionResponse(id, ViewerUrl(req.ViewerToken!), session.LastSequence);
+    }
+
+    /// <summary>Marks an open session as paused (or no longer paused) and tells its viewers.</summary>
+    public async Task SetPausedAsync(Guid id, bool paused, CancellationToken ct)
+    {
+        if (!await sessions.SetPausedAsync(id, paused, ct)) return;
+        log.LogInformation("Session {Session} {State}", id, paused ? "paused" : "resumed");
+        await hub.Clients.Group(TripHub.Group(id)).SendAsync(paused ? HubEvents.SessionPaused : HubEvents.SessionResumed, ct);
     }
 
     /// <summary>Closes a session, tells its viewers, and disconnects them.</summary>
@@ -48,6 +82,9 @@ public sealed class SessionService(
         }
         foreach (var viewer in tracker.TakeViewers(id)) viewer.Abort();
     }
+
+    // The viewer token goes in the fragment: browsers never send it to any server, so it stays out of logs.
+    private string ViewerUrl(string viewerToken) => $"{options.Value.PublicViewerUrl.TrimEnd('/')}#{viewerToken}";
 
     private static string? Trim(string? s, int max) => s is null ? null : s.Length <= max ? s : s[..max];
 }

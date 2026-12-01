@@ -6,7 +6,7 @@ namespace TabService;
 
 /// <summary>
 /// Housekeeping every hour: closes sessions the phone abandoned (no uploads for StaleSessionHours)
-/// and deletes sessions older than RetentionDays. Old samples are dropped by the Timescale retention policy.
+/// and deletes sessions without activity for RetentionDays. Old samples are dropped by the Timescale retention policy.
 /// </summary>
 public sealed class RetentionService(
     IServiceScopeFactory scopes,

@@ -16,11 +16,11 @@ public sealed class SampleStore(NpgsqlDataSource db)
         await using var cmd = db.CreateCommand(
             """
             INSERT INTO gps_samples (session_id, sequence, time, latitude, longitude, speed_mps, accuracy_m, altitude_m,
-                                     heading, provider, satellites_used, satellites_in_view, speed_accuracy_mps, bearing_accuracy_deg)
+                                     heading, provider, satellites_used, satellites_in_view, speed_accuracy_mps, bearing_accuracy_deg, segment)
             SELECT @sid, u.* FROM unnest(@seq, @time, @lat, @lon, @speed, @acc, @alt, @heading, @provider,
-                                         @satUsed, @satView, @speedAcc, @bearingAcc)
+                                         @satUsed, @satView, @speedAcc, @bearingAcc, @segment)
                 AS u(sequence, time, latitude, longitude, speed_mps, accuracy_m, altitude_m, heading, provider,
-                     satellites_used, satellites_in_view, speed_accuracy_mps, bearing_accuracy_deg)
+                     satellites_used, satellites_in_view, speed_accuracy_mps, bearing_accuracy_deg, segment)
             -- A sequence is stored once per session, even if re-sent with a different timestamp.
             WHERE NOT EXISTS (SELECT 1 FROM gps_samples g WHERE g.session_id = @sid AND g.sequence = u.sequence)
             ON CONFLICT DO NOTHING
@@ -41,6 +41,7 @@ public sealed class SampleStore(NpgsqlDataSource db)
         p.Add(Array("satView", NpgsqlDbType.Integer, samples.Select(s => (object?)s.SatellitesInView)));
         p.Add(Array("speedAcc", NpgsqlDbType.Double, samples.Select(s => (object?)s.SpeedAccuracyMps)));
         p.Add(Array("bearingAcc", NpgsqlDbType.Double, samples.Select(s => (object?)s.BearingAccuracyDeg)));
+        p.Add(Array("segment", NpgsqlDbType.Integer, samples.Select(s => (object?)s.Segment)));
 
         var inserted = new HashSet<int>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -53,7 +54,7 @@ public sealed class SampleStore(NpgsqlDataSource db)
         await using var cmd = db.CreateCommand(
             """
             SELECT sequence, time, latitude, longitude, speed_mps, accuracy_m, altitude_m, heading, provider,
-                   satellites_used, satellites_in_view, speed_accuracy_mps, bearing_accuracy_deg
+                   satellites_used, satellites_in_view, speed_accuracy_mps, bearing_accuracy_deg, segment
             FROM gps_samples WHERE session_id = @sid ORDER BY sequence
             """);
         cmd.Parameters.AddWithValue("sid", sessionId);
@@ -74,7 +75,8 @@ public sealed class SampleStore(NpgsqlDataSource db)
                 r.IsDBNull(9) ? null : r.GetInt32(9),
                 r.IsDBNull(10) ? null : r.GetInt32(10),
                 NullableDouble(r, 11),
-                NullableDouble(r, 12)));
+                NullableDouble(r, 12),
+                r.GetInt32(13)));
         }
         return list;
     }
