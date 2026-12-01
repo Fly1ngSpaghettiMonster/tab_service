@@ -7,6 +7,13 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
+  <!-- Local defaults; the Docker build overrides them. AssemblyVersion and FileVersion derive from Version. -->
+  <PropertyGroup>
+    <Version>0.0.0</Version>
+    <InformationalVersion>dev</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="Npgsql" Version="10.0.0" />
   </ItemGroup>

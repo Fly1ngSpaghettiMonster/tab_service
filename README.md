@@ -11,7 +11,7 @@ Stack: ASP.NET Core (.NET 10) minimal API, SignalR, PostgreSQL + TimescaleDB, Do
 ```bash
 cp .env.example .env      # set POSTGRES_PASSWORD and TAB_API_KEY (e.g. `openssl rand -hex 24`)
 docker compose up -d --build
-curl http://localhost:8080/health        # {"status":"ok"}
+curl http://localhost:8080/health        # {"status":"ok","version":"dev"}
 ```
 
 The schema and the retention policy are applied automatically at startup (`src/TabService/Data/schema.sql`).
@@ -31,6 +31,28 @@ docker compose exec db psql -U tab -d tab
 | `TAB_ALLOWED_ORIGINS` | empty | Comma-separated CORS origins, only needed if the viewer is served from another origin. |
 | `TAB_RETENTION_DAYS` | `60` | Sessions and samples older than this are deleted. |
 | `TAB_HTTP_PORT` | `8080` | Host port of the API. |
+
+### Version
+
+A version is a UTC date plus a 2-second tick (seconds since UTC midnight / 2), e.g. `2026.12.01-35122`. The deploy script computes it once and exports these variables before `docker compose build`:
+
+| Variable | Example | Default | Used for |
+| --- | --- | --- | --- |
+| `TAB_VERSION` | `2026.12.01-35122` | `dev` | Image tag (`tab_service-api:<version>`), `/health`, startup log, image label |
+| `NET_VERSION` | `2026.1201.35122` | `0.0.0` | Assembly and file version |
+| `GIT_SHA` | `abc1234` | `unknown` | Commit in the startup log and the image label |
+
+```bash
+TAB_VERSION=2026.12.01-35122 NET_VERSION=2026.1201.35122 GIT_SHA=abc1234 docker compose build api
+```
+
+Without them, `docker compose up -d --build` makes a `dev` build. The service logs its version at startup, before it connects to the database:
+
+```
+TAB service 2026.12.01-35122 starting (assembly 2026.1201.35122.0, commit abc1234)
+```
+
+Docker Compose picks the image tag from `TAB_VERSION`, so set the same value for `docker compose up`.
 
 ## Nginx Proxy Manager
 
@@ -101,7 +123,13 @@ The web dashboard opens at `https://tab.aabder.xyz/view#<TAB_ADMIN_KEY>`. The do
 
 ### `GET /health`
 
-Checks the database connection.
+Checks the database connection. Returns:
+
+```json
+{ "status": "ok", "version": "2026.12.01-35122" }
+```
+
+`version` is `dev` in local builds. The commit hash is never exposed over HTTP.
 
 ### SignalR hub `/hubs/trip`
 

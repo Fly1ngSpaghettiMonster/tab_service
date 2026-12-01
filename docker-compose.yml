@@ -17,7 +17,13 @@ services:
     # No ports: the database is only reachable from the api container.
 
   api:
-    build: .
+    image: tab_service-api:${TAB_VERSION:-dev}
+    build:
+      context: .
+      args:
+        APP_VERSION: ${TAB_VERSION:-dev}
+        NET_VERSION: ${NET_VERSION:-0.0.0}
+        GIT_SHA: ${GIT_SHA:-unknown}
     restart: unless-stopped
     depends_on:
       db:

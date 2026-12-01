@@ -70,7 +70,7 @@ app.MapGet("/health", async (NpgsqlDataSource db, CancellationToken ct) =>
 {
     await using var cmd = db.CreateCommand("SELECT 1");
     await cmd.ExecuteScalarAsync(ct);
-    return Results.Ok(new { status = "ok" });
+    return Results.Ok(new { status = "ok", version = AppVersion.Display });
 });
 
 var api = app.MapGroup("/api");
@@ -115,6 +115,10 @@ api.MapGet("/admin/sessions", async (HttpRequest http, SessionStore sessions, IO
 app.MapGet("/", () => Results.Redirect("/view/"));
 
 app.MapHub<TripHub>("/hubs/trip").RequireRateLimiting("hub");
+
+// Logged before the database is touched, so the running version is known even when the database is down.
+app.Logger.LogInformation("TAB service {Version} starting (assembly {AssemblyVersion}, commit {Commit})",
+    AppVersion.Display, AppVersion.AssemblyVersion, AppVersion.Commit);
 
 await Database.InitializeAsync(app.Services);
 app.Run();
