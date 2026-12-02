@@ -125,7 +125,7 @@ Header: `Authorization: Bearer <ownerToken>`. Returns `204` (also when the sessi
 
 ### `POST /api/sessions`
 
-Legacy: used by app versions before 2026.12.02 (the current app uses `PUT`). The server makes the id and tokens; the session is created open.
+Legacy: used by app versions before 2026.12.01-37739 (the current app uses `PUT`). The server makes the id and tokens; the session is created open.
 
 Header: `X-Api-Key: <TAB_API_KEY>`.
 
