@@ -26,7 +26,7 @@ docker compose exec db psql -U tab -d tab
 | --- | --- | --- |
 | `POSTGRES_PASSWORD` | (required) | Database password. Letters and digits only. |
 | `TAB_API_KEY` | (required, ≥ 16 chars) | Key the phone must send to create a session. Same value as `EXPO_PUBLIC_TAB_API_KEY` in the app. |
-| `TAB_ADMIN_KEY` | empty (admin off) | Unlocks the admin dashboard, `GET /api/admin/sessions` and `GET /api/admin/analytics/*`. At least 32 characters. Must differ from `TAB_API_KEY`. |
+| `TAB_ADMIN_KEY` | empty (admin off) | Unlocks the admin dashboard, `GET`/`DELETE /api/admin/sessions` and `GET /api/admin/analytics/*`. At least 32 characters. Must differ from `TAB_API_KEY`. |
 | `TAB_PUBLIC_VIEWER_URL` | `https://tab.aabder.xyz/view` | Base of the share link. The viewer token is appended as `#fragment`. |
 | `TAB_ALLOWED_ORIGINS` | empty | Comma-separated CORS origins, only needed if the viewer is served from another origin. |
 | `TAB_RETENTION_DAYS` | `60` | Samples older than this are deleted, and sessions without activity for this long. |
@@ -147,6 +147,15 @@ Header: `X-Admin-Key: <TAB_ADMIN_KEY>`.
 
 - Returns every stored session, open or closed, latest trip first. Each entry has `sessionId`, `clientTripId`, `startedAtUtc`, `closedAt`, `closeReason`, `pausedAt`, `sampleCount`, `firstSampleUtc` and `lastSampleUtc`.
 - Returns `401` for a wrong key, or when the admin key is not configured.
+
+### `DELETE /api/admin/sessions/{id}`
+
+Header: `X-Admin-Key: <TAB_ADMIN_KEY>`. Permanently deletes one session and all its samples, for example a duplicate journey.
+
+- If the session is still open, it is closed first with reason `revoked`: viewers get `SessionClosed("revoked")` and are disconnected. Admins watching it via `AdminJoin` get the same event.
+- The session row and its samples are deleted in one transaction.
+- Returns `204` once deleted, `404` if the session does not exist, `401` as above.
+- Nothing remembers the deleted id: if the phone later sends `PUT /api/sessions/{id}` with the same id, the session is created again (samples uploaded to it without a `PUT` first are rejected with `401`).
 
 ### `GET /api/admin/analytics/samples?from=<ISO>&to=<ISO>`
 

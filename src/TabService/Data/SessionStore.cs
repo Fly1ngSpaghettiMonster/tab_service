@@ -146,6 +146,31 @@ public sealed class SessionStore(NpgsqlDataSource db)
         return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct));
     }
 
+    /// <summary>
+    /// Deletes one session and all its samples in one transaction.
+    /// Returns the number of samples deleted, or null if the session does not exist.
+    /// </summary>
+    public async Task<int?> DeleteAsync(Guid id, CancellationToken ct)
+    {
+        await using var conn = await db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+
+        await using var session = new NpgsqlCommand("DELETE FROM share_sessions WHERE id = @id", conn, tx);
+        session.Parameters.AddWithValue("id", id);
+        if (await session.ExecuteNonQueryAsync(ct) == 0)
+        {
+            await tx.RollbackAsync(ct);
+            return null;
+        }
+
+        await using var samples = new NpgsqlCommand("DELETE FROM gps_samples WHERE session_id = @id", conn, tx);
+        samples.Parameters.AddWithValue("id", id);
+        var deleted = await samples.ExecuteNonQueryAsync(ct);
+
+        await tx.CommitAsync(ct);
+        return deleted;
+    }
+
     /// <summary>Every stored session with its sample count and time span, latest trip first (admin dashboard).</summary>
     public Task<List<AdminSessionSummary>> ListAllAsync(CancellationToken ct) =>
         ListAsync("", "s.started_at_utc DESC", null, null, ct);

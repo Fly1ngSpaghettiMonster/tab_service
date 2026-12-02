@@ -156,6 +156,13 @@ api.MapGet("/admin/sessions", async (HttpRequest http, SessionStore sessions, IO
         : Results.Unauthorized())
     .RequireRateLimiting("admin");
 
+// Admin dashboard: permanently deletes one session and its samples (e.g. a duplicate). Requires the admin key.
+api.MapDelete("/admin/sessions/{id:guid}", async (Guid id, HttpRequest http, SessionService service, IOptions<TabOptions> options, CancellationToken ct) =>
+{
+    if (!TripHub.IsAdmin(http.Headers["X-Admin-Key"].ToString(), options.Value)) return Results.Unauthorized();
+    return await service.DeleteAsync(id, ct) ? Results.NoContent() : Results.NotFound();
+}).RequireRateLimiting("admin");
+
 // Admin analytics: sessions with their samples (as columns) whose time is in [from, to). Both optional.
 api.MapGet("/admin/analytics/samples", async (HttpRequest http, DateTimeOffset? from, DateTimeOffset? to,
     SessionStore sessions, SampleStore samples, IOptions<TabOptions> options, CancellationToken ct) =>

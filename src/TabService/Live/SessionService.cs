@@ -70,6 +70,22 @@ public sealed class SessionService(
         return closed;
     }
 
+    /// <summary>
+    /// Admin: permanently deletes a session and its samples. An open session is closed first
+    /// ("revoked"), so its viewers get SessionClosed and are disconnected. False if it does not exist.
+    /// </summary>
+    public async Task<bool> DeleteAsync(Guid id, CancellationToken ct)
+    {
+        var session = await sessions.GetAsync(id, ct);
+        if (session is null) return false;
+        if (session.IsOpen) await CloseAsync(id, CloseReasons.Revoked, ct);
+
+        var samples = await sessions.DeleteAsync(id, ct);
+        if (samples is null) return false;
+        log.LogInformation("Session {Session} deleted by admin ({Samples} samples)", id, samples);
+        return true;
+    }
+
     public async Task DisconnectViewersAsync(Guid id, string reason)
     {
         try
