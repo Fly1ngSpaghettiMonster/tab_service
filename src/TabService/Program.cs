@@ -54,6 +54,9 @@ builder.Services.AddRateLimiter(o =>
     o.AddPolicy("admin", ctx => PerIp(ctx, 120)); // the key itself (>= 32 random chars) is what stops guessing
 });
 
+// Only used for the admin analytics responses (large, no secrets); see UseWhen below.
+builder.Services.AddResponseCompression(o => o.EnableForHttps = true);
+
 var origins = tab.AllowedOrigins.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 builder.Services.AddCors(o => o.AddDefaultPolicy(p =>
 {
@@ -67,6 +70,7 @@ app.UseForwardedHeaders();
 if (!string.IsNullOrWhiteSpace(tab.PathBase)) app.UsePathBase(tab.PathBase);
 app.UseCors();
 app.UseRateLimiter();
+app.UseWhen(ctx => ctx.Request.Path.StartsWithSegments("/api/admin/analytics"), a => a.UseResponseCompression());
 
 app.MapGet("/health", async (NpgsqlDataSource db, CancellationToken ct) =>
 {
@@ -151,6 +155,31 @@ api.MapGet("/admin/sessions", async (HttpRequest http, SessionStore sessions, IO
         ? Results.Ok(await sessions.ListAllAsync(ct))
         : Results.Unauthorized())
     .RequireRateLimiting("admin");
+
+// Admin analytics: sessions with their samples (as columns) whose time is in [from, to). Both optional.
+api.MapGet("/admin/analytics/samples", async (HttpRequest http, DateTimeOffset? from, DateTimeOffset? to,
+    SessionStore sessions, SampleStore samples, IOptions<TabOptions> options, CancellationToken ct) =>
+{
+    if (!TripHub.IsAdmin(http.Headers["X-Admin-Key"].ToString(), options.Value)) return Results.Unauthorized();
+    var list = await sessions.ListWithSamplesInRangeAsync(from, to, ct);
+    var columns = await samples.GetRangeAsync(from, to, ct);
+    // Only sessions found by both queries: one deleted or first filled in between them is left out.
+    var result = list.Where(s => columns.ContainsKey(s.SessionId))
+        .Select(s => new AnalyticsSession(s, columns[s.SessionId]))
+        .ToList();
+    return Results.Ok(new AnalyticsSamplesResponse(result));
+}).RequireRateLimiting("admin");
+
+// Admin analytics: ingest per time bucket and latency, for samples received in [from, to). Both optional.
+api.MapGet("/admin/analytics/pipeline", async (HttpRequest http, DateTimeOffset? from, DateTimeOffset? to, int? bucketMinutes,
+    SampleStore samples, IOptions<TabOptions> options, CancellationToken ct) =>
+{
+    if (!TripHub.IsAdmin(http.Headers["X-Admin-Key"].ToString(), options.Value)) return Results.Unauthorized();
+    var bucket = TimeSpan.FromMinutes(Math.Clamp(bucketMinutes ?? 60, 1, 1440));
+    var ingest = await samples.GetIngestAsync(from, to, bucket, ct);
+    var latency = await samples.GetLatencyAsync(from, to, ct);
+    return Results.Ok(new PipelineResponse(ingest, latency));
+}).RequireRateLimiting("admin");
 
 // The domain root has no page of its own: send people to the web app.
 app.MapGet("/", () => Results.Redirect("/view/"));

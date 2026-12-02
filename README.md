@@ -26,7 +26,7 @@ docker compose exec db psql -U tab -d tab
 | --- | --- | --- |
 | `POSTGRES_PASSWORD` | (required) | Database password. Letters and digits only. |
 | `TAB_API_KEY` | (required, ≥ 16 chars) | Key the phone must send to create a session. Same value as `EXPO_PUBLIC_TAB_API_KEY` in the app. |
-| `TAB_ADMIN_KEY` | empty (admin off) | Unlocks the admin dashboard and `GET /api/admin/sessions`. At least 32 characters. Must differ from `TAB_API_KEY`. |
+| `TAB_ADMIN_KEY` | empty (admin off) | Unlocks the admin dashboard, `GET /api/admin/sessions` and `GET /api/admin/analytics/*`. At least 32 characters. Must differ from `TAB_API_KEY`. |
 | `TAB_PUBLIC_VIEWER_URL` | `https://tab.aabder.xyz/view` | Base of the share link. The viewer token is appended as `#fragment`. |
 | `TAB_ALLOWED_ORIGINS` | empty | Comma-separated CORS origins, only needed if the viewer is served from another origin. |
 | `TAB_RETENTION_DAYS` | `60` | Samples older than this are deleted, and sessions without activity for this long. |
@@ -147,6 +147,41 @@ Header: `X-Admin-Key: <TAB_ADMIN_KEY>`.
 
 - Returns every stored session, open or closed, latest trip first. Each entry has `sessionId`, `clientTripId`, `startedAtUtc`, `closedAt`, `closeReason`, `pausedAt`, `sampleCount`, `firstSampleUtc` and `lastSampleUtc`.
 - Returns `401` for a wrong key, or when the admin key is not configured.
+
+### `GET /api/admin/analytics/samples?from=<ISO>&to=<ISO>`
+
+Header: `X-Admin-Key: <TAB_ADMIN_KEY>`. `from` and `to` are optional ISO 8601 times (missing = unbounded; URL-encode a `+` offset, or use `Z`). Invalid times return `400`.
+
+- Returns every session with at least one sample whose `time` is in `[from, to)`, oldest trip first, with only those samples, ordered by `sequence`:
+
+  ```json
+  { "sessions": [ { "session": { ... }, "samples": { "seq": [], "seg": [], "t": [], "rx": [], "lat": [], "lon": [],
+      "spd": [], "spdAcc": [], "acc": [], "alt": [], "head": [], "brgAcc": [], "satU": [], "satV": [], "prov": [] } } ] }
+  ```
+
+- `session` has the shape of one `GET /api/admin/sessions` entry; its `sampleCount`, `firstSampleUtc` and `lastSampleUtc` cover all of the session's samples, not only the range.
+- `samples` holds parallel arrays of equal length, one entry per sample: `seq` sequence, `seg` segment, `t` sample time and `rx` received time (Unix ms), `lat`/`lon`, then the optional fields (`null` where the phone sent none): `spd` speed m/s, `spdAcc` speed accuracy m/s, `acc` accuracy m, `alt` altitude m, `head` heading, `brgAcc` bearing accuracy deg, `satU`/`satV` satellites used/in view, `prov` provider.
+- The response is gzip/Brotli-compressed when the client accepts it (only the analytics endpoints compress).
+- Returns `401` as above.
+
+### `GET /api/admin/analytics/pipeline?from=<ISO>&to=<ISO>&bucketMinutes=<int>`
+
+Header: `X-Admin-Key: <TAB_ADMIN_KEY>`. The range applies to `received_at`; `bucketMinutes` defaults to 60 and is clamped to 1-1440.
+
+```json
+{
+  "ingest": [ { "bucketStart": "2026-12-01T10:00:00+00:00", "samples": 123, "sessions": 2 } ],
+  "latency": {
+    "overall":  { "count": 0, "p50Ms": null, "p95Ms": null, "maxMs": null },
+    "live":     { "count": 0, "p50Ms": null, "p95Ms": null, "maxMs": null },
+    "uploaded": { "count": 0, "p50Ms": null, "p95Ms": null, "maxMs": null }
+  }
+}
+```
+
+- `ingest`: samples and distinct sessions per `time_bucket` of `received_at`, oldest first; empty buckets are omitted.
+- `latency`: `received_at - time` in ms (`percentile_cont` for p50/p95). `live` covers sessions whose `closeReason` is not `uploaded` (open ones included), `uploaded` the ones uploaded after the trip. With `count` 0 the ms fields are `null`. Values can be negative if the phone's clock runs ahead.
+- Returns `401` as above.
 
 The web dashboard opens at `https://tab.aabder.xyz/view#<TAB_ADMIN_KEY>`. The domain root (`/`) redirects to `/view/`.
 

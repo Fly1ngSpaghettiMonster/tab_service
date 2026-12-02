@@ -147,10 +147,23 @@ public sealed class SessionStore(NpgsqlDataSource db)
     }
 
     /// <summary>Every stored session with its sample count and time span, latest trip first (admin dashboard).</summary>
-    public async Task<List<AdminSessionSummary>> ListAllAsync(CancellationToken ct)
+    public Task<List<AdminSessionSummary>> ListAllAsync(CancellationToken ct) =>
+        ListAsync("", "s.started_at_utc DESC", null, null, ct);
+
+    /// <summary>
+    /// Sessions with at least one sample whose time is in [from, to) (null = unbounded), oldest trip first.
+    /// The counts and time span still cover all of a session's samples, as in <see cref="ListAllAsync"/>.
+    /// </summary>
+    public Task<List<AdminSessionSummary>> ListWithSamplesInRangeAsync(DateTimeOffset? from, DateTimeOffset? to, CancellationToken ct) =>
+        ListAsync(
+            $"WHERE EXISTS (SELECT 1 FROM gps_samples g WHERE g.session_id = s.id {SampleStore.RangeCondition("g.time", from, to)})",
+            "s.started_at_utc, s.id", from, to, ct);
+
+    private async Task<List<AdminSessionSummary>> ListAsync(
+        string where, string orderBy, DateTimeOffset? from, DateTimeOffset? to, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
-            """
+            $"""
             SELECT s.id, s.client_trip_id, s.started_at_utc, s.location_source, s.created_at, s.last_seen_at,
                    s.closed_at, s.close_reason, st.n, st.first_time, st.last_time, s.paused_at
             FROM share_sessions s
@@ -158,8 +171,10 @@ public sealed class SessionStore(NpgsqlDataSource db)
                 SELECT count(*) AS n, min(g.time) AS first_time, max(g.time) AS last_time
                 FROM gps_samples g WHERE g.session_id = s.id
             ) st ON true
-            ORDER BY s.started_at_utc DESC
+            {where}
+            ORDER BY {orderBy}
             """);
+        SampleStore.AddRangeParameters(cmd, from, to);
         var list = new List<AdminSessionSummary>();
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
